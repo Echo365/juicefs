@@ -62,8 +62,7 @@ func Compact(conf chunk.Config, store chunk.ChunkStore, slices []meta.Slice, id 
 	compactSizeHistogram.Observe(float64(size))
 	logger.Debugf("compact %d slices (%d bytes) to new slice %d", len(slices), size, id)
 
-	writer := store.NewWriter(id, tierID)
-	writer.SetWriteback(false)
+	writer := chunk.NewCompactionWriter(store, id, tierID)
 
 	var pos int
 	for i, s := range slices {

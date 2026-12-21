@@ -227,13 +227,14 @@ func freePage(p *Page) {
 // slice for write only
 type wSlice struct {
 	rSlice
-	pages       [][]*Page
-	uploaded    int
-	errors      chan error
-	uploadError error
-	pendings    int
-	writeback   bool
-	tierID      uint8
+	pages        [][]*Page
+	uploaded     int
+	errors       chan error
+	uploadFailed atomic.Bool
+	uploads      *sync.WaitGroup
+	pendings     int
+	writeback    bool
+	tierID       uint8
 }
 
 func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
@@ -244,6 +245,17 @@ func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
 		writeback: store.conf.Writeback,
 		tierID:    tierID,
 	}
+}
+
+// NewCompactionWriter keeps cleanup and store shutdown behind all direct PUTs,
+// including requests that outlive their timeout. Normal writes retain their timeout policy.
+func NewCompactionWriter(store ChunkStore, id uint64, tierID uint8) Writer {
+	w := store.NewWriter(id, tierID)
+	w.SetWriteback(false)
+	if s, ok := w.(*wSlice); ok {
+		s.uploads = new(sync.WaitGroup)
+	}
+	return w
 }
 
 func (s *wSlice) SetID(id uint64) {
@@ -299,7 +311,7 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 	return n, nil
 }
 
-func (store *cachedStore) put(ctx context.Context, key string, p *Page) error {
+func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads *sync.WaitGroup) error {
 	if store.upLimit != nil {
 		store.upLimit.Wait(int64(len(p.Data)))
 	}
@@ -308,7 +320,13 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page) error {
 		reqID string
 		sc    = object.DefaultStorageClass
 	)
+	if uploads != nil {
+		uploads.Add(1)
+	}
 	return utils.WithTimeout(ctx, func(ctx context.Context) error {
+		if uploads != nil {
+			defer uploads.Done()
+		}
 		defer p.Release()
 		st := time.Now()
 		err := store.storage.Put(ctx, key, bytes.NewReader(p.Data), object.WithRequestID(&reqID), object.WithStorageClass(&sc))
@@ -344,7 +362,6 @@ func (store *cachedStore) delete(key string) error {
 }
 
 func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s *wSlice) error {
-	sync := s != nil
 	blen := len(block.Data)
 	bufSize := store.compressor.CompressBound(blen)
 	var buf *Page
@@ -355,7 +372,7 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 		buf.Acquire()
 	}
 	defer buf.Release()
-	if sync && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
+	if s != nil && (blen < store.conf.BlockSize || store.conf.CacheLargeWrite) {
 		// block will be freed after written into disk
 		store.bcache.cache(key, block, false, false)
 	}
@@ -366,17 +383,19 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 	}
 	buf.Data = buf.Data[:n]
 
+	var uploads *sync.WaitGroup
 	try, max := 0, 3
-	if sync {
+	if s != nil {
+		uploads = s.uploads
 		max = store.conf.MaxRetries + 1
 	}
 	for ; try < max; try++ {
 		time.Sleep(time.Second * time.Duration(try*try))
-		if s != nil && s.uploadError != nil {
+		if s != nil && s.uploadFailed.Load() {
 			err = fmt.Errorf("(cancelled) upload block %s: %s (after %d tries)", key, err, try)
 			break
 		}
-		if err = store.put(ctx, key, buf); err == nil {
+		if err = store.put(ctx, key, buf, uploads); err == nil {
 			break
 		}
 		logger.Debugf("Upload %s: %s (try %d)", key, err, try+1)
@@ -393,8 +412,14 @@ func (s *wSlice) upload(indx int) {
 	pages := s.pages[indx]
 	s.pages[indx] = nil
 	s.pendings++
+	if s.uploads != nil {
+		s.uploads.Add(1)
+	}
 
 	go func() {
+		if s.uploads != nil {
+			defer s.uploads.Done()
+		}
 		var block *Page
 		var off int
 		if len(pages) == 1 {
@@ -494,6 +519,9 @@ func (s *wSlice) FlushTo(offset int) error {
 }
 
 func (s *wSlice) Finish(length int) error {
+	if s.uploads != nil {
+		defer s.uploads.Wait()
+	}
 	if s.length != length {
 		return fmt.Errorf("Length mismatch: %v != %v", s.length, length)
 	}
@@ -504,7 +532,7 @@ func (s *wSlice) Finish(length int) error {
 	}
 	for i := 0; i < s.pendings; i++ {
 		if err := <-s.errors; err != nil {
-			s.uploadError = err
+			s.uploadFailed.Store(true)
 			return err
 		}
 	}
@@ -512,6 +540,10 @@ func (s *wSlice) Finish(length int) error {
 }
 
 func (s *wSlice) Abort() {
+	if s.uploads != nil {
+		s.uploadFailed.Store(true)
+		s.uploads.Wait()
+	}
 	for i := range s.pages {
 		for _, b := range s.pages[i] {
 			freePage(b)

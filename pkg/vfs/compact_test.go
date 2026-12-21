@@ -18,11 +18,17 @@ package vfs
 
 import (
 	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCompact(t *testing.T) {
@@ -93,6 +99,88 @@ func TestCompact(t *testing.T) {
 	if err == nil {
 		t.Fatalf("compact should fail with read but got nil")
 	}
+}
 
-	// TODO: inject write failure
+// The first PUT models a backend that cannot interrupt an in-flight write.
+type gatedCompactStore struct {
+	object.ObjectStorage
+	calls                  atomic.Int32
+	gate, retried, deleted chan struct{}
+	once                   sync.Once
+	fail                   bool
+}
+
+func (s *gatedCompactStore) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
+	n := s.calls.Add(1)
+	if n == 1 {
+		<-s.gate
+		return s.ObjectStorage.Put(context.Background(), key, in, getters...)
+	}
+	if n == 3 {
+		close(s.retried)
+	}
+	if s.fail {
+		return errors.New("failed block")
+	}
+	return s.ObjectStorage.Put(ctx, key, in, getters...)
+}
+
+func (s *gatedCompactStore) Delete(ctx context.Context, key string, getters ...object.AttrGetter) error {
+	s.once.Do(func() { close(s.deleted) })
+	return s.ObjectStorage.Delete(ctx, key, getters...)
+}
+
+func TestCompactWaitsForOutstandingPuts(t *testing.T) {
+	for _, name := range []string{"block-error", "timeout-retry"} {
+		t.Run(name, func(t *testing.T) {
+			mem, err := object.CreateStorage("mem", "", "", "", "")
+			require.NoError(t, err)
+			blob := &gatedCompactStore{
+				ObjectStorage: mem,
+				gate:          make(chan struct{}),
+				retried:       make(chan struct{}),
+				deleted:       make(chan struct{}),
+				fail:          name == "block-error",
+			}
+			release := sync.OnceFunc(func() { close(blob.gate) })
+			defer release()
+			conf := chunk.Config{BlockSize: 256 << 10, MaxUpload: 2, MaxRetries: 1, BufferSize: 64 << 20, CacheDir: "memory", Compress: "lz4"}
+			if !blob.fail {
+				conf.PutTimeout = 100 * time.Millisecond
+			}
+			store := chunk.NewCachedStore(blob, conf, nil)
+			done := make(chan error, 1)
+			go func() {
+				done <- Compact(conf, store, []meta.Slice{{Len: uint32(2 * conf.BlockSize)}}, 9, 0)
+			}()
+			select {
+			case <-blob.retried:
+			case <-time.After(10 * time.Second):
+				t.Fatal("second attempt did not start")
+			}
+			select {
+			case <-blob.deleted:
+				t.Fatal("cleanup raced an active PUT")
+			case err := <-done:
+				t.Fatalf("compact returned during PUT: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			release()
+			select {
+			case err := <-done:
+				if blob.fail {
+					require.Error(t, err)
+					select {
+					case <-blob.deleted:
+					default:
+						t.Fatal("failed upload was not cleaned up")
+					}
+				} else {
+					require.NoError(t, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("compact did not finish")
+			}
+		})
+	}
 }

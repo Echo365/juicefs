@@ -268,3 +268,44 @@ func TestShutdownWaitsForTimedOutDelete(t *testing.T) {
 	require.ErrorIs(t, writer.Finish(4096), os.ErrClosed)
 	chunk.Shutdown(store)
 }
+
+func TestCompactBoundsAbortCleanup(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	blob := &delayedDeleteStore{mem, make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(blob.release) })
+	defer release()
+	conf := chunk.Config{BlockSize: 256 << 10, MaxUpload: 1, MaxDownload: 1, BufferSize: 64 << 20, CacheDir: "memory", Compress: "lz4", PutTimeout: 100 * time.Millisecond}
+	store := chunk.NewCachedStore(blob, conf, nil)
+	w := store.NewWriter(42, 0)
+	_, err = w.WriteAt(make([]byte, conf.BlockSize), 0)
+	require.NoError(t, err)
+	require.NoError(t, w.Finish(conf.BlockSize))
+	// The missing second input triggers Abort after a full output block.
+	sl := []meta.Slice{{Id: 42, Size: uint32(conf.BlockSize), Len: uint32(conf.BlockSize)}, {Id: 43, Size: 4096, Len: 4096}}
+	require.Error(t, Compact(conf, store, sl, 50, 0))
+	select {
+	case <-blob.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup not started")
+	}
+	for id := uint64(51); id < 59; id++ {
+		require.ErrorContains(t, Compact(conf, store, sl, id, 0), "compaction capacity exhausted")
+	}
+	drained := make(chan struct{})
+	go func() { chunk.Drain(store); close(drained) }()
+	select {
+	case <-drained:
+		t.Fatal("GC advanced while cleanup was active")
+	case <-time.After(150 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup did not drain")
+	}
+	require.True(t, chunk.CanRestart(store))
+	require.NoError(t, Compact(conf, store, sl[:1], 60, 0))
+	chunk.Shutdown(store)
+}

@@ -935,6 +935,30 @@ func increaseRlimit() {
 	}
 }
 
+// Check before stopping FUSE: after a successful stop, the old server cannot
+// resume reading requests. A final flush can still start new background I/O.
+func prepareUpgrade(store chunk.ChunkStore, stopFuse func() bool, save func() error, timeout time.Duration) (bool, error) {
+	if !chunk.CanRestart(store) || !stopFuse() {
+		return false, nil
+	}
+	if err := save(); err != nil {
+		return false, err
+	}
+	// State is durable. Leave time for the new client to inherit the mount
+	// within shutdownGraceful's 60s deadline, even if the backend stalls.
+	done := make(chan struct{})
+	go func() {
+		chunk.Shutdown(store)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		logger.Warnf("storage shutdown exceeded %s during upgrade, exiting with saved state", timeout)
+	}
+	return true, nil
+}
+
 func installHandler(m meta.Meta, mp string, v *vfs.VFS) {
 	// Go will catch all the signals
 	signal.Ignore(syscall.SIGPIPE)
@@ -947,16 +971,20 @@ func installHandler(m meta.Meta, mp string, v *vfs.VFS) {
 			if sig == syscall.SIGHUP {
 				path := fmt.Sprintf("/tmp/state%d.json", os.Getppid())
 				if err := v.FlushAll(""); err == nil {
-					if !fuse.Shutdown() {
-						logger.Warnf("FUSE session is busy, don't restart")
-						continue
-					}
-					err = v.FlushAll(path)
+					ready, err := prepareUpgrade(v.Store, fuse.Shutdown, func() error {
+						if err := v.FlushAll(path); err != nil {
+							return err
+						}
+						m.FlushSession()
+						return nil
+					}, 10*time.Second)
 					if err != nil {
 						logger.Fatalf("flush buffered data failed: %s", err)
 					}
-					m.FlushSession()
-					chunk.Shutdown(v.Store)
+					if !ready {
+						logger.Warnf("FUSE session or storage is busy, don't restart")
+						continue
+					}
 					logger.Warnf("exit with code 1")
 					os.Exit(1)
 				} else {

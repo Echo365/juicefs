@@ -202,6 +202,8 @@ Resource busy -- try 'diskutil unmount'
   * 对 Linux 而言，`juicefs umount --force` 意味着 `umount --lazy`，文件系统会被卸载，但已打开的文件不会关闭，而是等进程退出后再退出 FUSE 客户端。
   * 对 macOS 而言，`juicefs umount --force` 意味着 `umount -f`，文件系统会被强制卸载，已打开的文件会强制关闭。
 
+正常卸载时，客户端会等待切片合并的清理任务以及已发出的 PUT 和 DELETE 请求结束，再关闭对象存储连接。如果存储后端无法取消已超时的请求，挂载点消失后客户端进程仍可能继续等待。
+
 ## 系统自动 mount 不生效 {#netmount}
 
 管理员一般通过 `--update-fstab` 更新 `/etc/fstab` 以确保系统在重启后自动 mount JuiceFS 文件系统，但某些最小化的 Linux 发行版本如 Alpine, 可能在其基础镜像中缺少 netmount 或类似功能的包。这个包对于网络文件系统是必要的。如果缺少 netmount 包，系统在重启后无法在 `/etc/fstab` 中自动挂载 JuiceFS 文件系统。为了解决这个问题，需安装 netmount 包并启动相关服务。

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,20 +106,19 @@ func TestCompact(t *testing.T) {
 // The first PUT models a backend that cannot interrupt an in-flight write.
 type gatedCompactStore struct {
 	object.ObjectStorage
-	calls                  atomic.Int32
-	gate, retried, deleted chan struct{}
-	once                   sync.Once
-	fail                   bool
+	calls                 atomic.Int32
+	gate, deleted, closed chan struct{}
+	firstKey              string
+	once                  sync.Once
+	fail                  bool
 }
 
 func (s *gatedCompactStore) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
 	n := s.calls.Add(1)
 	if n == 1 {
+		s.firstKey = key
 		<-s.gate
 		return s.ObjectStorage.Put(context.Background(), key, in, getters...)
-	}
-	if n == 3 {
-		close(s.retried)
 	}
 	if s.fail {
 		return errors.New("failed block")
@@ -130,6 +131,32 @@ func (s *gatedCompactStore) Delete(ctx context.Context, key string, getters ...o
 	return s.ObjectStorage.Delete(ctx, key, getters...)
 }
 
+func (s *gatedCompactStore) Shutdown() { close(s.closed) }
+
+type retryCompactStore struct {
+	object.ObjectStorage
+	calls atomic.Int32
+}
+
+func (s *retryCompactStore) Put(ctx context.Context, key string, in io.Reader, getters ...object.AttrGetter) error {
+	if s.calls.Add(1) == 1 {
+		return os.ErrClosed
+	}
+	return s.ObjectStorage.Put(ctx, key, in, getters...)
+}
+
+// A closed backend connection can be retried while the store is open.
+func TestCompactRetriesClosedConnection(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	blob := &retryCompactStore{ObjectStorage: mem}
+	conf := chunk.Config{BlockSize: 256 << 10, MaxUpload: 2, MaxRetries: 1, BufferSize: 64 << 20, CacheDir: "memory", Compress: "lz4"}
+	store := chunk.NewCachedStore(blob, conf, nil)
+	defer chunk.Shutdown(store)
+	require.NoError(t, Compact(conf, store, []meta.Slice{{Len: 4096}}, 9, 0))
+	require.Equal(t, int32(2), blob.calls.Load())
+}
+
 func TestCompactWaitsForOutstandingPuts(t *testing.T) {
 	for _, name := range []string{"block-error", "timeout-retry"} {
 		t.Run(name, func(t *testing.T) {
@@ -138,49 +165,106 @@ func TestCompactWaitsForOutstandingPuts(t *testing.T) {
 			blob := &gatedCompactStore{
 				ObjectStorage: mem,
 				gate:          make(chan struct{}),
-				retried:       make(chan struct{}),
 				deleted:       make(chan struct{}),
+				closed:        make(chan struct{}),
 				fail:          name == "block-error",
 			}
 			release := sync.OnceFunc(func() { close(blob.gate) })
 			defer release()
 			conf := chunk.Config{BlockSize: 256 << 10, MaxUpload: 2, MaxRetries: 1, BufferSize: 64 << 20, CacheDir: "memory", Compress: "lz4"}
+			length := 2 * conf.BlockSize
 			if !blob.fail {
+				// A partial block's key contains its actual length.
+				length = 4096
 				conf.PutTimeout = 100 * time.Millisecond
 			}
 			store := chunk.NewCachedStore(blob, conf, nil)
 			done := make(chan error, 1)
-			go func() {
-				done <- Compact(conf, store, []meta.Slice{{Len: uint32(2 * conf.BlockSize)}}, 9, 0)
-			}()
+			go func() { done <- Compact(conf, store, []meta.Slice{{Len: uint32(length)}}, 9, 0) }()
+			// Compaction must give up its result so a foreground write can
+			// proceed, while cleanup and storage shutdown still wait.
 			select {
-			case <-blob.retried:
-			case <-time.After(10 * time.Second):
-				t.Fatal("second attempt did not start")
+			case err := <-done:
+				if blob.fail {
+					require.ErrorContains(t, err, "failed block")
+				} else {
+					require.ErrorIs(t, err, utils.ErrFuncTimeout)
+					require.Equal(t, int32(2), blob.calls.Load())
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("compaction blocked behind an outstanding PUT")
 			}
+			go chunk.Shutdown(store)
 			select {
 			case <-blob.deleted:
 				t.Fatal("cleanup raced an active PUT")
-			case err := <-done:
-				t.Fatalf("compact returned during PUT: %v", err)
+			case <-blob.closed:
+				t.Fatal("shutdown raced an active PUT")
 			case <-time.After(100 * time.Millisecond):
 			}
 			release()
 			select {
-			case err := <-done:
-				if blob.fail {
-					require.Error(t, err)
-					select {
-					case <-blob.deleted:
-					default:
-						t.Fatal("failed upload was not cleaned up")
-					}
-				} else {
-					require.NoError(t, err)
-				}
+			case <-blob.closed:
 			case <-time.After(5 * time.Second):
-				t.Fatal("compact did not finish")
+				t.Fatal("shutdown did not finish")
 			}
+			select {
+			case <-blob.deleted:
+			default:
+				t.Fatal("failed upload was not cleaned up")
+			}
+			_, err = mem.Head(context.Background(), blob.firstKey)
+			require.ErrorIs(t, err, os.ErrNotExist)
 		})
 	}
+}
+
+type delayedDeleteStore struct {
+	object.ObjectStorage
+	started, release, closed chan struct{}
+}
+
+func (s *delayedDeleteStore) Delete(_ context.Context, key string, getters ...object.AttrGetter) error {
+	close(s.started)
+	<-s.release
+	attrs := object.ApplyGetters(getters...)
+	attrs.SetRequestID("late")
+	return s.ObjectStorage.Delete(context.Background(), key, getters...)
+}
+
+func (s *delayedDeleteStore) Shutdown() { close(s.closed) }
+
+func TestShutdownWaitsForTimedOutDelete(t *testing.T) {
+	mem, err := object.CreateStorage("mem", "", "", "", "")
+	require.NoError(t, err)
+	blob := &delayedDeleteStore{mem, make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	release := sync.OnceFunc(func() { close(blob.release) })
+	defer release()
+	conf := chunk.Config{BlockSize: 256 << 10, MaxUpload: 2, BufferSize: 64 << 20, CacheDir: "memory", Compress: "lz4", PutTimeout: 100 * time.Millisecond}
+	store := chunk.NewCachedStore(blob, conf, nil)
+	require.ErrorIs(t, store.Remove(9, 4096), utils.ErrFuncTimeout)
+	select {
+	case <-blob.started:
+	case <-time.After(time.Second):
+		t.Fatal("delete did not start")
+	}
+	go chunk.Shutdown(store)
+	select {
+	case <-blob.closed:
+		t.Fatal("shutdown raced a timed-out DELETE")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-blob.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not finish")
+	}
+	require.ErrorIs(t, store.Remove(9, 4096), os.ErrClosed)
+	require.ErrorIs(t, Compact(conf, store, []meta.Slice{{Len: 4096}}, 10, 0), os.ErrClosed)
+	writer := store.NewWriter(11, 0)
+	_, err = writer.WriteAt(make([]byte, 4096), 0)
+	require.NoError(t, err)
+	require.ErrorIs(t, writer.Finish(4096), os.ErrClosed)
+	chunk.Shutdown(store)
 }

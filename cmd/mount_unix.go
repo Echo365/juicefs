@@ -47,9 +47,9 @@ import (
 	"github.com/juicedata/godaemon"
 	"github.com/urfave/cli/v2"
 
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/fuse"
 	"github.com/juicedata/juicefs/pkg/meta"
-	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juicedata/juicefs/pkg/version"
 	"github.com/juicedata/juicefs/pkg/vfs"
@@ -935,7 +935,7 @@ func increaseRlimit() {
 	}
 }
 
-func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorage) {
+func installHandler(m meta.Meta, mp string, v *vfs.VFS) {
 	// Go will catch all the signals
 	signal.Ignore(syscall.SIGPIPE)
 	signalChan := make(chan os.Signal, 10)
@@ -956,7 +956,7 @@ func installHandler(m meta.Meta, mp string, v *vfs.VFS, blob object.ObjectStorag
 						logger.Fatalf("flush buffered data failed: %s", err)
 					}
 					m.FlushSession()
-					object.Shutdown(blob)
+					chunk.Shutdown(v.Store)
 					logger.Warnf("exit with code 1")
 					os.Exit(1)
 				} else {

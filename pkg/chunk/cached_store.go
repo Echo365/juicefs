@@ -42,7 +42,8 @@ const pageSize = 1 << 16  // 64K
 const SlowRequest = time.Second * time.Duration(10)
 
 var (
-	logger = utils.GetLogger("juicefs")
+	logger         = utils.GetLogger("juicefs")
+	errStoreClosed = fmt.Errorf("chunk store: %w", os.ErrClosed)
 )
 
 type pendingItem struct {
@@ -231,7 +232,7 @@ type wSlice struct {
 	uploaded     int
 	errors       chan error
 	uploadFailed atomic.Bool
-	uploads      *sync.WaitGroup
+	uploads      *compactionUploads
 	pendings     int
 	writeback    bool
 	tierID       uint8
@@ -247,15 +248,26 @@ func sliceForWrite(id uint64, store *cachedStore, tierID uint8) *wSlice {
 	}
 }
 
-// NewCompactionWriter keeps cleanup and store shutdown behind all direct PUTs,
-// including requests that outlive their timeout. Normal writes retain their timeout policy.
-func NewCompactionWriter(store ChunkStore, id uint64, tierID uint8) Writer {
+// Track workers as well as requests which can outlive their worker's timeout.
+type compactionUploads struct {
+	sync.WaitGroup
+	active atomic.Int32
+}
+
+// NewCompactionWriter reserves the store until Finish succeeds or Abort cleans up.
+// The caller must Abort on any error, including a failed Finish.
+func NewCompactionWriter(store ChunkStore, id uint64, tierID uint8) (Writer, error) {
 	w := store.NewWriter(id, tierID)
 	w.SetWriteback(false)
 	if s, ok := w.(*wSlice); ok {
-		s.uploads = new(sync.WaitGroup)
+		s.store.compactions.RLock()
+		if s.store.closed {
+			s.store.compactions.RUnlock()
+			return nil, errStoreClosed
+		}
+		s.uploads = new(compactionUploads)
 	}
-	return w
+	return w, nil
 }
 
 func (s *wSlice) SetID(id uint64) {
@@ -311,9 +323,12 @@ func (s *wSlice) WriteAt(p []byte, off int64) (n int, err error) {
 	return n, nil
 }
 
-func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads *sync.WaitGroup) error {
+func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads *compactionUploads) error {
 	if store.upLimit != nil {
 		store.upLimit.Wait(int64(len(p.Data)))
+	}
+	if !store.beginWrite() {
+		return errStoreClosed
 	}
 	p.Acquire()
 	var (
@@ -322,10 +337,13 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads 
 	)
 	if uploads != nil {
 		uploads.Add(1)
+		uploads.active.Add(1)
 	}
 	return utils.WithTimeout(ctx, func(ctx context.Context) error {
+		defer store.writes.RUnlock()
 		if uploads != nil {
 			defer uploads.Done()
+			defer uploads.active.Add(-1)
 		}
 		defer p.Release()
 		st := time.Now()
@@ -342,18 +360,27 @@ func (store *cachedStore) put(ctx context.Context, key string, p *Page, uploads 
 }
 
 func (store *cachedStore) delete(key string) error {
+	if !store.beginWrite() {
+		return errStoreClosed
+	}
 	st := time.Now()
 	var reqID string
 	err := utils.WithTimeout(context.TODO(), func(ctx context.Context) error {
+		defer store.writes.RUnlock()
 		return store.storage.Delete(ctx, key, object.WithRequestID(&reqID))
 	}, store.conf.PutTimeout)
+	// A timed-out backend may still be writing its request ID.
+	var loggedID string
+	if !errors.Is(err, utils.ErrFuncTimeout) {
+		loggedID = reqID
+	}
 	used := time.Since(st)
 	if err != nil && (strings.Contains(err.Error(), "NoSuchKey") ||
 		strings.Contains(err.Error(), "not found") ||
 		strings.Contains(err.Error(), "No such file")) {
 		err = nil
 	}
-	logRequest("DELETE", key, "", reqID, err, used)
+	logRequest("DELETE", key, "", loggedID, err, used)
 	store.objectReqsHistogram.WithLabelValues("DELETE", "").Observe(used.Seconds())
 	if err != nil {
 		store.objectReqErrors.Add(1)
@@ -383,7 +410,7 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 	}
 	buf.Data = buf.Data[:n]
 
-	var uploads *sync.WaitGroup
+	var uploads *compactionUploads
 	try, max := 0, 3
 	if s != nil {
 		uploads = s.uploads
@@ -395,7 +422,7 @@ func (store *cachedStore) upload(ctx context.Context, key string, block *Page, s
 			err = fmt.Errorf("(cancelled) upload block %s: %s (after %d tries)", key, err, try)
 			break
 		}
-		if err = store.put(ctx, key, buf, uploads); err == nil {
+		if err = store.put(ctx, key, buf, uploads); err == nil || errors.Is(err, errStoreClosed) {
 			break
 		}
 		logger.Debugf("Upload %s: %s (try %d)", key, err, try+1)
@@ -519,9 +546,6 @@ func (s *wSlice) FlushTo(offset int) error {
 }
 
 func (s *wSlice) Finish(length int) error {
-	if s.uploads != nil {
-		defer s.uploads.Wait()
-	}
 	if s.length != length {
 		return fmt.Errorf("Length mismatch: %v != %v", s.length, length)
 	}
@@ -536,22 +560,42 @@ func (s *wSlice) Finish(length int) error {
 			return err
 		}
 	}
+	if s.uploads != nil {
+		// A retry succeeded, but publishing its key while an old PUT can still
+		// overwrite it would race later deletion, even from another client.
+		if s.uploads.active.Load() != 0 {
+			return fmt.Errorf("compaction PUT still running after retry: %w", utils.ErrFuncTimeout)
+		}
+		s.store.compactions.RUnlock()
+	}
 	return nil
 }
 
 func (s *wSlice) Abort() {
 	if s.uploads != nil {
 		s.uploadFailed.Store(true)
-		s.uploads.Wait()
+		// A foreground write can be waiting for this compaction. Keep the
+		// reservation through cleanup without holding up that write.
+		go func() {
+			defer s.store.compactions.RUnlock()
+			s.uploads.Wait()
+			s.abort()
+		}()
+		return
 	}
+	s.abort()
+}
+
+func (s *wSlice) abort() {
 	for i := range s.pages {
 		for _, b := range s.pages[i] {
 			freePage(b)
 		}
 		s.pages[i] = nil
 	}
-	// delete uploaded blocks
-	s.length = s.uploaded
+	// Delete only submitted blocks. The last key uses the actual length,
+	// even though FlushTo rounds up to a block boundary.
+	s.length = min(s.uploaded, s.length)
 	_ = s.Remove()
 }
 
@@ -695,6 +739,12 @@ func (c *Config) CacheEnabled() bool {
 }
 
 type cachedStore struct {
+	shutdown sync.Once
+	// Shutdown holds both locks when setting closed. Either read lock
+	// protects a check followed by admission of work.
+	compactions     sync.RWMutex
+	writes          sync.RWMutex
+	closed          bool
 	storage         object.ObjectStorage
 	bcache          CacheManager
 	fetcher         *prefetcher
@@ -1325,6 +1375,34 @@ func (store *cachedStore) UpdateLimit(upload, download int64) {
 			store.downLimit = nil
 		}
 	}
+}
+
+// beginWrite pairs with RUnlock in the backend goroutine, not the timeout caller.
+func (store *cachedStore) beginWrite() bool {
+	store.writes.RLock()
+	if store.closed {
+		store.writes.RUnlock()
+		return false
+	}
+	return true
+}
+
+// Shutdown drains compaction cleanup before stopping writes, since cleanup
+// itself submits DELETEs. Call after shutting down the metadata session.
+func Shutdown(store ChunkStore) {
+	s, ok := store.(*cachedStore)
+	if !ok {
+		object.Shutdown(store.BlobStorage())
+		return
+	}
+	s.shutdown.Do(func() {
+		s.compactions.Lock()
+		s.writes.Lock()
+		s.closed = true
+		s.writes.Unlock()
+		s.compactions.Unlock()
+		object.Shutdown(s.storage)
+	})
 }
 
 func (store *cachedStore) BlobStorage() object.ObjectStorage {

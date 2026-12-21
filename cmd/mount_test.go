@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/juicedata/juicefs/pkg/chunk"
 	"github.com/juicedata/juicefs/pkg/meta"
 	"github.com/juicedata/juicefs/pkg/object"
 	"github.com/juicedata/juicefs/pkg/utils"
@@ -219,6 +220,9 @@ func TestMountShutdown(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hook.Reset()
 			store := &mountTestStore{}
+			cached := chunk.NewCachedStore(store, chunk.Config{
+				CacheDir: "memory", BlockSize: 1 << 20, MaxUpload: 1, MaxDownload: 1, Compress: "lz4",
+			}, nil)
 			shutdownMount(mp, func(path string) error {
 				require.Empty(t, path)
 				store.calls = append(store.calls, "flush")
@@ -226,7 +230,7 @@ func TestMountShutdown(t *testing.T) {
 			}, func() error {
 				store.calls = append(store.calls, "close")
 				return tc.closeErr
-			}, store)
+			}, cached)
 			assert.Equal(t, []string{"flush", "close", "shutdown"}, store.calls)
 
 			var messages []string

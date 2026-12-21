@@ -202,6 +202,8 @@ In such case:
   * For Linux, `juicefs umount --force` is translated to `umount --lazy`, file system will be detached, but opened files remain, FUSE client will exit when file descriptors are released.
   * For macOS, `juicefs umount --force` is translated to `umount -f`, file system will be forcibly unmounted and opened files will be closed immediately.
 
+During a graceful unmount, the client waits for compaction cleanup and outstanding PUT and DELETE requests before closing the object store. If the backend cannot cancel a timed-out request, the client process may keep running after the mount point disappears.
+
 ## Fail to mount jfs after system reboot {#netmount}
 
 Minimized Linux distribution, such as Alpine, may lack the 'netmount' package within their base image. The absence of the 'netmount' package can lead to failure in automatically mounting network file system like JuiceFS defined in '/etc/fstab' post-rebooting. To rectify this problem, following is the recommended method to install the 'netmount' package, using Alpine as an example:
